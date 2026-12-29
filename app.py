@@ -1,5 +1,4 @@
 """Single-owner gateway. No transcript or chat persistence on disk."""
-import imageio_ffmpeg
 import tempfile, os, json, secrets, hashlib, sqlite3, asyncio, time, math
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -7,18 +6,28 @@ import httpx
 from fastapi import FastAPI, Request, HTTPException, Depends
 from pydantic import BaseModel, Field
 
-app=FastAPI(title="YUG AI",version="2.0")
+app=FastAPI(title="YUG AI",version="2.2.0")
 TEXT=os.getenv("TEXT_MODEL","gpt-5.4-mini")
-AUDIO=os.getenv("AUDIO_MODEL","gpt-transcribe")
+AUDIO=os.getenv("AUDIO_MODEL","gpt-4o-mini-transcribe")
 DB=os.getenv("USAGE_DB","usage.db")
 IST=ZoneInfo("Asia/Kolkata")
 lock=asyncio.Lock()
 
 async def auth(r: Request):
     token=os.getenv("YUG_TOKEN","")
-    if len(token)<32 or not secrets.compare_digest(r.headers.get("authorization","").encode(),("Bearer "+token).encode()):
+    sent=r.headers.get("authorization","").encode()
+    mobile=os.getenv("YUG_DEVICE_HASH","")
+    valid=(len(token)>=32 and secrets.compare_digest(sent,("Bearer "+token).encode()))
+    device=(sent.startswith(b"Bearer ") and len(sent)>=39 and secrets.compare_digest(hashlib.sha256(sent[7:]).hexdigest().encode(),mobile.encode()))
+    if not (valid or device):
         raise HTTPException(401,"Access denied")
     if not os.getenv("OPENAI_API_KEY"): raise HTTPException(503,"Provider not configured")
+
+@app.post("/settings",dependencies=[Depends(auth)])
+def settings():
+    return {"version":22,"model":TEXT,"audio":AUDIO,"mode":os.getenv("YUG_MODE","Hybrid"),
+            "live":os.getenv("YUG_LIVE")=="1","semantic":os.getenv("YUG_SEMANTIC")=="1",
+            "power":os.getenv("YUG_POWER","Balanced"),"language":os.getenv("YUG_LANGUAGE","Hinglish")}
 
 def budget(operation,units=0):
     today=datetime.now(IST).strftime("%Y-%m-%d")
@@ -95,7 +104,12 @@ async def convert(data):
         return await decode(fp)
 
 async def decode(fp):
-    proc=await asyncio.create_subprocess_exec(imageio_ffmpeg.get_ffmpeg_exe(),"-nostdin","-loglevel","error","-protocol_whitelist","file",
+    import shutil
+    executable=shutil.which("ffmpeg")
+    if not executable:
+        from imageio_ffmpeg import get_ffmpeg_exe
+        executable=get_ffmpeg_exe()
+    proc=await asyncio.create_subprocess_exec(executable,"-nostdin","-loglevel","error","-protocol_whitelist","file",
         "-format_whitelist","mov,mp4,m4a,3gp,3g2,mj2,ogg,matroska,webm,wav,aac,amr,mp3,flac",
         "-i","/proc/self/fd/0","-vn","-t","7201","-ac","1","-ar","16000","-b:a","24k","-reservoir","0","-id3v2_version","0","-f","mp3","pipe:1",
         stdin=fp,stdout=-1,stderr=-1)
@@ -184,4 +198,4 @@ async def minutes(body:Minutes):
 
 @app.get("/")
 async def health():
-    return {"service":"YUG AI","status":"online","version":"2.0"}
+    return {"service":"YUG AI","status":"online","version":app.version}
